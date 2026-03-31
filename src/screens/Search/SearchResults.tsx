@@ -11,6 +11,7 @@ import {augmentSearchQuery} from '#/lib/strings/helpers'
 import {useActorSearch} from '#/state/queries/actor-search'
 import {usePopularFeedsSearch} from '#/state/queries/feed'
 import {useSearchPostsQuery} from '#/state/queries/search-posts'
+import {useSearchPostsV2Query} from '#/state/queries/search-posts-v2'
 import {useSession} from '#/state/session'
 import {useLoggedOutViewControls} from '#/state/shell/logged-out'
 import {useCloseAllActiveElements} from '#/state/util'
@@ -19,6 +20,7 @@ import {TabBar} from '#/view/com/pager/TabBar'
 import {Post} from '#/view/com/post/Post'
 import {ProfileCardWithFollowBtn} from '#/view/com/profile/ProfileCard'
 import {List} from '#/view/com/util/List'
+import {type SearchFilters} from '#/screens/Search/searchParams'
 import {atoms as a, useTheme, web} from '#/alf'
 import * as FeedCard from '#/components/FeedCard'
 import * as Layout from '#/components/Layout'
@@ -32,31 +34,39 @@ import type * as bsky from '#/types/bsky'
 let SearchResults = ({
   query,
   queryWithParams,
+  filters,
+  hasFilters,
   activeTab,
   onPageSelected,
   headerHeight,
-  initialPage = 0,
 }: {
   query: string
   queryWithParams: string
+  filters: SearchFilters
+  hasFilters: boolean
   activeTab: number
   onPageSelected: (page: number) => void
   headerHeight: number
-  initialPage?: number
 }): React.ReactNode => {
   const {t: l} = useLingui()
+  const activePage = hasFilters && activeTab > 1 ? 0 : activeTab
+  const tabShape = hasFilters ? 'filtered' : 'plain'
 
   const sections = useMemo(() => {
-    if (!queryWithParams) return []
-    const noParams = queryWithParams === query
+    if (!query && !hasFilters) return []
+    // People and Feeds tabs only make sense for a plain text query - structured
+    // post filters don't apply to them.
+    const noFilters = !hasFilters
     return [
       {
         title: l`Top`,
         component: (
           <SearchScreenPostResults
-            query={queryWithParams}
+            query={query}
+            queryWithParams={queryWithParams}
+            filters={filters}
             sort="top"
-            active={activeTab === 0}
+            active={activePage === 0}
           />
         ),
       },
@@ -64,35 +74,38 @@ let SearchResults = ({
         title: l`Latest`,
         component: (
           <SearchScreenPostResults
-            query={queryWithParams}
+            query={query}
+            queryWithParams={queryWithParams}
+            filters={filters}
             sort="latest"
-            active={activeTab === 1}
+            active={activePage === 1}
           />
         ),
       },
-      noParams && {
+      noFilters && {
         title: l`People`,
         component: (
-          <SearchScreenUserResults query={query} active={activeTab === 2} />
+          <SearchScreenUserResults query={query} active={activePage === 2} />
         ),
       },
-      noParams && {
+      noFilters && {
         title: l`Feeds`,
         component: (
-          <SearchScreenFeedsResults query={query} active={activeTab === 3} />
+          <SearchScreenFeedsResults query={query} active={activePage === 3} />
         ),
       },
     ].filter(Boolean) as {
       title: string
       component: React.ReactNode
     }[]
-  }, [l, query, queryWithParams, activeTab])
+  }, [l, query, queryWithParams, filters, hasFilters, activePage])
 
   // There may be fewer tabs after changing the search options.
-  const selectedPage = initialPage > sections.length - 1 ? 0 : initialPage
+  const selectedPage = activePage > sections.length - 1 ? 0 : activePage
 
   return (
     <Pager
+      key={tabShape}
       onPageSelected={onPageSelected}
       renderTabBar={props => (
         <Layout.Center style={[a.z_10, web([a.sticky, {top: headerHeight}])]}>
@@ -214,10 +227,14 @@ type SearchResultSlice =
 
 let SearchScreenPostResults = ({
   query,
+  queryWithParams,
+  filters,
   sort,
   active,
 }: {
   query: string
+  queryWithParams: string
+  filters?: SearchFilters
   sort?: 'top' | 'latest'
   active: boolean
 }): React.ReactNode => {
@@ -227,10 +244,31 @@ let SearchScreenPostResults = ({
   const [isPTR, setIsPTR] = useState(false)
   const trackPostView = usePostViewTracking('SearchResults')
 
-  const augmentedQuery = useMemo(() => {
+  const advancedSearchV2Enabled = ax.features.enabled(
+    ax.features.AdvancedSearchV2Enable,
+  )
+
+  const augmentedV2Query = useMemo(() => {
     return augmentSearchQuery(query || '', {did: currentAccount?.did})
   }, [query, currentAccount])
+  const augmentedV1Query = useMemo(() => {
+    return augmentSearchQuery(queryWithParams || '', {did: currentAccount?.did})
+  }, [queryWithParams, currentAccount])
 
+  // Both hooks are called to keep hook order stable; `enabled` ensures only the
+  // gated one actually fetches. V2 sends structured `filters` as separate
+  // params, V1 keeps the existing single-`q` behavior.
+  const v1 = useSearchPostsQuery({
+    query: augmentedV1Query,
+    sort,
+    enabled: active && !advancedSearchV2Enabled,
+  })
+  const v2 = useSearchPostsV2Query({
+    query: augmentedV2Query,
+    filters,
+    sort,
+    enabled: active && advancedSearchV2Enabled,
+  })
   const {
     isFetched,
     data: results,
@@ -240,7 +278,7 @@ let SearchScreenPostResults = ({
     fetchNextPage,
     isFetchingNextPage,
     hasNextPage,
-  } = useSearchPostsQuery({query: augmentedQuery, sort, enabled: active})
+  } = advancedSearchV2Enabled ? v2 : v1
 
   const t = useTheme()
   const onPullToRefresh = useCallback(async () => {
